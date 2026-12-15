@@ -36,8 +36,24 @@ and open `https://<device address>` from any computer or phone on the same netwo
 
 The gateway uses HTTPS, so the password never crosses your network in the clear. Its certificates come from a small
 certificate authority the device makes for itself (nothing is fetched from the internet), so a browser warns the first
-time. You can click past it, or get rid of it for good: download the certificate authority from the link at the bottom
-of the start page and install it on your computer as trusted for websites.
+time. You can click past it, or get rid of it for good: the **certificate page**, linked at the bottom of the start
+page, has the steps for iPhone and iPad (a profile to install), Mac and Windows (a command to paste), Android and Linux.
+
+What you install can't be used against other websites. The authority's root signs one certificate, limited to `.local`
+names, the device's own name and private network addresses, and its key is then deleted. The limited one's key is what
+stays on the MPC. Each device's authority has the device's name and four random characters in its own name, so two MPCs
+can be told apart.
+
+**Upgrading from 1.0.2 or older:** the gateway keeps the authority it had, because you may have installed it. That one is
+named "Caddy Local Authority" and isn't limited. To replace it, use "Make a new certificate authority" at the bottom of
+the certificate page, remove the old one from your phones and computers, and install the new one.
+
+### The device's name
+
+The MPC answers at its name with `.local` after it, such as `https://mpc-live-iii.local`; the start page shows it. Every
+unit of a model has the same stock name. Give yours another under **Device name** on the settings page (or `hostname=`),
+above all with two of the same model on one network. The firmware puts the stock name back at every boot, and the
+gateway sets yours again when MPC starts. The change needs no new certificate on your phones and computers.
 
 ## The start page
 
@@ -105,6 +121,7 @@ keeps your edits.
 | `enabled` | `1` | `0` starts nothing |
 | `bind` | `127.0.0.1` | `127.0.0.1`: the device only, through a tunnel. `0.0.0.0`: every network the device is on |
 | `port` | `443` | the HTTPS port (MPC's own web server has 80) |
+| `hostname` | empty | the device's name: it answers at `<hostname>.local`. Lower-case letters, digits and hyphens. Empty: the stock name |
 | `user` | empty | the user name. Empty: `mpc` |
 | `password` | empty | the password, no spaces, quotes or backslashes. Empty: `mpc` |
 | `forward` | empty | your own ports, `name:local_port:gateway_port`, separated by spaces |
@@ -116,7 +133,8 @@ keeps your edits.
 | `addins_dir` | empty | the folder that holds every addin's folder (empty: `/data/mpc-addins`) |
 
 The folder also holds `password.hash` (what Caddy is given), the `Caddyfile` written at each start, the pages in
-`www/`, and the certificate authority in `data/`. Uninstalling leaves those, and so the folder, in place. Delete the
+`www/`, the certificate authority in `ca/` (in `data/` for one made by 1.0.2 or older), and Caddy's certificates in `data/`.
+Uninstalling leaves those, and so the folder, in place. Delete the
 folder to remove them; a new install then makes a new certificate authority.
 
 ## Security notes
@@ -132,6 +150,9 @@ folder to remove them; a new install then makes a new certificate authority.
   settings through a browser that is logged in.
 - Caddy has no limit on login attempts. Each wrong password costs it one bcrypt hash (cost 10), and it runs on one core
   at the lowest priority, so guessing can't take MPC's CPU away. A long password is what stops guessing.
+- The certificate authority is limited by X.509 name constraints in the certificate the device keeps the key of. An
+  address outside the private ranges gets a certificate from a separate authority nobody installs, so the browser warns
+  there. Without `openssl` on the device, Caddy makes an authority that isn't limited, and the certificate page says so.
 - Caddy runs as root, as everything on the device does.
 
 ## Installing

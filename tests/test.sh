@@ -204,6 +204,7 @@ for SH in /bin/sh ${BB:+busybox}; do
     rm -rf /tmp/mpc-gateway-ca.*
     setup "bind=0.0.0.0"; mpc; started
     check "$SH: made at the first start, given to Caddy" '[ -s "$G/ca/root.crt" ] && grep -q "key $G/ca/int.key" "$G/Caddyfile"'
+    check "$SH: no second authority when nothing needs it" '! grep -q unlimited "$G/Caddyfile"'
     check "$SH: the root's key is nowhere" '[ -z "$(find "$G" -name "root.key")" ] && [ -z "$(ls -d /tmp/mpc-gateway-ca.* 2>/dev/null)" ] && [ "$(ls "$G/ca" | tr "\n" " ")" = "int.crt int.key name names root.crt " ]'
     check "$SH: signs for local names and private addresses" '(for n in DNS:mpc-test.local DNS:any.local DNS:mpc-test DNS:localhost IP:127.0.0.1 IP:192.168.1.5 IP:10.1.2.3 IP:172.31.0.1 IP:169.254.1.1 IP:100.100.1.1; do signs $n || { echo "$n"; exit 1; }; done)'
     check "$SH: and for nothing else" '(for n in DNS:example.com DNS:local.example.com DNS:notlocal IP:8.8.8.8 IP:172.32.0.1 IP:100.128.0.1 IP:::1; do signs $n && { echo "$n"; exit 1; }; grep -q "permitted subtree" "$T/l.out" || exit 1; done)'
@@ -224,7 +225,7 @@ wait_for "[ -S $G/settings.sock ]"; post "new_ca=1" > /dev/null
 check "replacing it deletes its folder" 'wait_for "[ -s $G/ca/root.crt ] && grep -q \"pki {\" $G/Caddyfile" 100 && [ ! -e "$G/data/pki/authorities/local" ]'
 stop_mpc
 setup "bind=0.0.0.0"; printf '#!/bin/sh\necho "2: eth0 inet 8.8.4.4/24 x"; echo "3: eth1 inet 192.168.7.7/24 x"\n' > "$T/bin/ip"; chmod 755 "$T/bin/ip"; mpc; started
-check "an address it may not sign for gets a site with the other authority" 'grep -q "^https://8.8.4.4:443 {" "$G/Caddyfile" && grep -q "https://192.168.7.7:443, " "$G/Caddyfile" && grep -q "ca unlimited$" "$G/Caddyfile"'
+check "an address it may not sign for gets a site with the other authority" 'grep -q "^https://8.8.4.4:443 {" "$G/Caddyfile" && grep -q "https://192.168.7.7:443, " "$G/Caddyfile" && grep -q "ca unlimited$" "$G/Caddyfile" && grep -q "ca unlimited {" "$G/Caddyfile"'
 stop_mpc; rm "$T/bin/ip"
 
 echo "--- refusals"

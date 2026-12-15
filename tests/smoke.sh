@@ -76,7 +76,7 @@ check "your own route works" "get https://mpc:\$PW@127.0.0.1/mine/ && grep -qx m
 check "your route Caddy refuses is skipped, logged" "grep -q \"route $G/routes.d/broken.caddy: Caddy refuses it\" $G/log.txt && ! grep -q broken.caddy $G/Caddyfile"
 check "device only by default (127.0.0.1)" "grep -qi \"0100007F:01BB 00000000:0000 0A\" /proc/net/tcp && ! grep -qi \"00000000:01BB 00000000:0000 0A\" /proc/net/tcp"
 check "the certificate authority is offered" "waitfor \"get https://mpc:\$PW@127.0.0.1/root.crt\" && grep -q \"BEGIN CERTIFICATE\" /tmp/out"
-check "its key on the device is the limited one, the root key deleted" "[ -s $G/ca/int.key ] && [ -z \"\$(find $G -path \"*local/root.key\" -o -path \"*/ca/root.key\")\" ]"
+check "its key on the device is the limited one, the root key deleted" "[ -s $G/ca/int.key ] && [ -z \"\$(find $G -name root.key)\" ]"
 check "trusted with the offered root, on the main port and an addin port" "trusted localhost && trusted localhost 16720"
 check "the certificate page and the profile, with its type" "get https://mpc:\$PW@127.0.0.1/certificate/ && grep -q Import-Certificate /tmp/out && wget -S -T 10 --no-check-certificate -O /tmp/out https://mpc:\$PW@127.0.0.1/mpc-gateway.mobileconfig 2>&1 | grep -qi \"content-type: application/x-apple-aspen-config\" && grep -q com.apple.security.root /tmp/out && ! get https://127.0.0.1/certificate/"
 backend 6730 commander-backend

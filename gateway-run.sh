@@ -342,9 +342,7 @@ write_caddyfile() {
             echo "				key $CADIR/int.key"
             echo "			}"
             echo "		}"
-            echo "		ca unlimited {"
-            echo "			name \"MPC Gateway (do not install)\""
-            echo "		}"
+            for h in $HOSTS; do within "$h" || { echo "		ca unlimited {"; echo "			name \"MPC Gateway (do not install)\""; echo "		}"; break; }; done
             echo "	}"
         fi
         echo "}"
@@ -531,9 +529,11 @@ $(cat www/root.crt)
 Import-Certificate -FilePath \$f -CertStoreLocation Cert:\CurrentUser\Root</pre>
 <button type="button" class="copy">Copy</button></details>
 <details id="android"><summary>Android</summary><ol>
-<li>Download the <a href="/root.crt" download="mpc-gateway.crt">certificate</a>.</li>
-<li>In the Settings app, search for <b>CA certificate</b> (often under Security, Encryption &amp; credentials, Install a
-certificate), accept the warning, and pick the file.</li>
+<li>Download the <a href="/root.crt" download="mpc-gateway.crt">certificate</a>. If Android says it must be installed in
+Settings, tap Close.</li>
+<li>In the Settings app, go to Security &amp; privacy, More security &amp; privacy, <b>Encryption &amp; credentials</b>,
+Install a certificate, <b>CA certificate</b>. (Names differ between phones: searching Settings for "CA certificate" helps.)</li>
+<li>Tap <b>Install anyway</b> and pick mpc-gateway.crt.</li>
 </ol><p>Android has no one-tap install for this. Chrome uses the certificate; many other apps don't.</p></details>
 <details id="linux"><summary>Linux</summary>
 <p>Download the <a href="/root.crt" download="mpc-gateway.crt">certificate</a>, then, in the folder it's in:</p>
