@@ -35,7 +35,10 @@ printf 'ADDIN_ID=evil\nADDIN_NAME=$(touch /tmp/pwned)\nADDIN_WEB_PORT=$(touch /t
 printf 'ADDIN_ID=quiet\nADDIN_NAME="No web"\n' > "$A/quiet/addin.manifest"
 printf 'handle_path /mine/* {\n\trespond mine\n}\n' > "$A/gateway/routes.d/mine.caddy"
 printf 'handle_path /broken/* {\n\tnot_a_directive\n}\n' > "$A/gateway/routes.d/broken.caddy"
-docker run --rm --platform "$PLATFORM" -v "$A:/addins" "$IMAGE" sh -c '
+docker run --rm --platform "$PLATFORM" --hostname mpc-smoke -v "$A:/addins" "$IMAGE" sh -c '
+apk add -q openssl || exit 1
+# the certificate served for a name checks out against the offered root
+trusted() { echo | openssl s_client -connect 127.0.0.1:${2:-443} -servername $1 -verify_hostname $1 -verify_return_error -CAfile $G/www/root.crt > /tmp/tls 2>&1; }
 G=/addins/gateway
 fail=0; check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
 get() { wget -q -T 10 --no-check-certificate -O /tmp/out "$@" 2>/tmp/err; }   # url; body in /tmp/out
@@ -73,6 +76,9 @@ check "your own route works" "get https://mpc:\$PW@127.0.0.1/mine/ && grep -qx m
 check "your route Caddy refuses is skipped, logged" "grep -q \"route $G/routes.d/broken.caddy: Caddy refuses it\" $G/log.txt && ! grep -q broken.caddy $G/Caddyfile"
 check "device only by default (127.0.0.1)" "grep -qi \"0100007F:01BB 00000000:0000 0A\" /proc/net/tcp && ! grep -qi \"00000000:01BB 00000000:0000 0A\" /proc/net/tcp"
 check "the certificate authority is offered" "waitfor \"get https://mpc:\$PW@127.0.0.1/root.crt\" && grep -q \"BEGIN CERTIFICATE\" /tmp/out"
+check "its key on the device is the limited one, the root key deleted" "[ -s $G/ca/int.key ] && [ -z \"\$(find $G -path \"*local/root.key\" -o -path \"*/ca/root.key\")\" ]"
+check "trusted with the offered root, on the main port and an addin port" "trusted localhost && trusted localhost 16720"
+check "the certificate page and the profile, with its type" "get https://mpc:\$PW@127.0.0.1/certificate/ && grep -q Import-Certificate /tmp/out && wget -S -T 10 --no-check-certificate -O /tmp/out https://mpc:\$PW@127.0.0.1/mpc-gateway.mobileconfig 2>&1 | grep -qi \"content-type: application/x-apple-aspen-config\" && grep -q com.apple.security.root /tmp/out && ! get https://127.0.0.1/certificate/"
 backend 6730 commander-backend
 check "a service that starts later turns up, without a reload" "waitfor \"svc | grep -q \\\"commander.*up.:true\\\"\" && ! grep -q \"Caddy reloaded\" $G/log.txt"
 rm -rf /addins/remote
@@ -102,6 +108,10 @@ sleep 1000 & MPC3=$!
 ADDIN_DIR=$G MPC_PID=$MPC3 sh $G/gateway-run.sh &
 check "bind=0.0.0.0: answers on the device address $IP" "waitfor \"get https://mpc:changed-in-conf@\$IP/files/\" && grep -qx files-backend /tmp/out"
 check "bind=0.0.0.0: a certificate for that address" "grep -q \"https://\$IP:443\" $G/Caddyfile"
+check "bind=0.0.0.0: <name>.local, trusted" "trusted mpc-smoke.local"
+cp $G/www/root.crt /tmp/old.crt
+get --header "X-Gateway-Settings: 1" --post-data "new_ca=1" https://mpc:changed-in-conf@127.0.0.1/settings/api
+check "a new certificate authority: served and trusted, the old one not" "waitfor \"! cmp -s $G/www/root.crt /tmp/old.crt && trusted mpc-smoke.local\" && ! openssl s_client -connect 127.0.0.1:443 -servername mpc-smoke.local -verify_return_error -CAfile /tmp/old.crt < /dev/null > /dev/null 2>&1"
 kill $MPC3; sleep 4
 chmod -R a+rwX /addins 2>/dev/null
 [ $fail = 0 ] || { echo "--- services.json"; cat $G/www/services.json; echo "--- log"; tail -n 40 $G/log.txt; exit 1; }

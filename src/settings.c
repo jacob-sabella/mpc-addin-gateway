@@ -4,6 +4,7 @@
 //   POST /settings/api   form fields (application/x-www-form-urlencoded) for any of the keys below. Every value is
 //                        checked; then mpc_gateway_addin.conf is rewritten in place (comments and order kept, through
 //                        a .new file and rename) and settings.changed is made, which gateway-run.sh sees and restarts with.
+//                        new_ca=1 is no setting: it makes the file new-ca, for a new certificate authority at that restart.
 // A POST needs the header X-Gateway-Settings: 1. A page on another site can't send that header without a CORS
 // preflight, which nothing here answers, so it can't change the settings through a browser that has the password.
 // One request at a time, 5 s to send it, 16 KB at most: it's a settings page, used by one person now and then.
@@ -26,11 +27,11 @@
 #define MAX_VAL 512
 #define MAX_CONF 65536
 
-static const char *KEYS[] = {"enabled", "bind", "port", "user", "password", "forward", "nice", "memory_mb", "rescan_s",
+static const char *KEYS[] = {"enabled", "bind", "port", "user", "password", "forward", "hostname", "nice", "memory_mb", "rescan_s",
                              "log", "config", "addins_dir"};
 #define NKEYS (sizeof KEYS / sizeof *KEYS)
 static const char *conf_path;
-static char changed_path[4096];
+static char changed_path[4096], new_ca_path[4096];
 
 static int key_index(const char *k) {
     for (size_t i = 0; i < NKEYS; i++)
@@ -69,6 +70,14 @@ static int forward_ok(const char *v) {   // name:local_port:gateway_port, separa
     }
     return 1;
 }
+static int hostname_ok(const char *v) {   // empty (the stock name), or one lower-case DNS label
+    size_t n = strlen(v);
+    if (!n) return 1;
+    if (n > 63 || v[0] == '-' || v[n - 1] == '-' || !strcmp(v, "localhost")) return 0;
+    for (; *v; v++)
+        if (!(*v >= 'a' && *v <= 'z') && !(*v >= '0' && *v <= '9') && *v != '-') return 0;
+    return 1;
+}
 // Why a value is refused, or NULL when it's fine.
 static const char *refuse(const char *k, const char *v) {
     if (strlen(v) > MAX_VAL) return "too long";
@@ -81,6 +90,7 @@ static const char *refuse(const char *k, const char *v) {
     if (!strcmp(k, "password"))   // "" keeps the one there is; the page never sends ""
         return strlen(v) <= 128 && !strpbrk(v, " \t\"'\\") ? NULL : "no spaces, quotes or backslashes";
     if (!strcmp(k, "forward")) return forward_ok(v) ? NULL : "name:local_port:gateway_port, separated by spaces";
+    if (!strcmp(k, "hostname")) return hostname_ok(v) ? NULL : "lower-case letters, digits and inner hyphens, up to 63";
     if (!strcmp(k, "nice")) return num_in(v, 0, 19) ? NULL : "0 to 19";
     if (!strcmp(k, "memory_mb")) return num_in(v, 16, 4096) ? NULL : "16 to 4096";
     if (!strcmp(k, "rescan_s")) return num_in(v, 2, 3600) ? NULL : "2 to 3600";
@@ -177,11 +187,17 @@ static int url_decode(char *s) {   // in place; 0 on a bad escape
 
 static void post_settings(int fd, char *body) {
     char *val[NKEYS] = {0};
+    int new_ca = 0;
     for (char *save = NULL, *pair = strtok_r(body, "&", &save); pair; pair = strtok_r(NULL, "&", &save)) {
         char *eq = strchr(pair, '=');
         if (!eq) { reply_error(fd, 400, NULL, "a field without a value"); return; }
         *eq = 0;
         if (!url_decode(pair) || !url_decode(eq + 1)) { reply_error(fd, 400, NULL, "a bad % escape"); return; }
+        if (!strcmp(pair, "new_ca")) {
+            if (strcmp(eq + 1, "1")) { reply_error(fd, 400, pair, "1, or leave it out"); return; }
+            new_ca = 1;
+            continue;
+        }
         int i = key_index(pair);
         if (i < 0) { reply_error(fd, 400, NULL, "an unknown setting"); return; }
         const char *why = refuse(pair, eq + 1);
@@ -220,7 +236,10 @@ static void post_settings(int fd, char *body) {
     int bad = ferror(f) | (fflush(f) != 0) | (fsync(fileno(f)) != 0);
     bad |= fclose(f) != 0;
     if (bad || rename(tmp, conf_path) != 0) { unlink(tmp); reply_error(fd, 500, NULL, "can't write the settings file"); return; }
-    FILE *c = fopen(changed_path, "w");
+    FILE *c = new_ca ? fopen(new_ca_path, "w") : NULL;
+    if (new_ca && !c) { reply_error(fd, 500, NULL, "can't ask for a new certificate authority"); return; }
+    if (c) fclose(c);
+    c = fopen(changed_path, "w");
     if (c) fclose(c);
     reply(fd, 200, "{\"ok\":true}");
 }
@@ -278,8 +297,9 @@ int main(int argc, char **argv) {
     }
     conf_path = argv[2];
     const char *slash = strrchr(conf_path, '/');   // settings.changed goes next to the settings file
-    if (slash) snprintf(changed_path, sizeof changed_path, "%.*s/settings.changed", (int)(slash - conf_path), conf_path);
-    else snprintf(changed_path, sizeof changed_path, "settings.changed");
+    int dir = slash ? (int)(slash - conf_path) + 1 : 0;
+    snprintf(changed_path, sizeof changed_path, "%.*ssettings.changed", dir, conf_path);
+    snprintf(new_ca_path, sizeof new_ca_path, "%.*snew-ca", dir, conf_path);
     signal(SIGPIPE, SIG_IGN);
     umask(077);
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);

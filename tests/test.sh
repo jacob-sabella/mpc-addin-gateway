@@ -18,10 +18,19 @@ mkdir -p "$T/bin"
 printf '#include <stdlib.h>\n#include <unistd.h>\nint main(int c, char **v) { sleep(c > 1 ? atoi(v[1]) : 60); return 0; }\n' |
     gcc -x c -o "$T/bin/MPC" -
 cp "$T/bin/MPC" "$T/bin/other"; cp "$T/bin/MPC" "$T/bin/MPC Sample"
+# A stand-in hostname, its name in a file: the script must never rename the computer running the tests.
+printf '#!/bin/sh\n[ $# = 0 ] && exec cat "%s/run/name"\nprintf "%%s\\n" "$1" > "%s/run/name"\n' "$T" "$T" > "$T/bin/hostname"; chmod 755 "$T/bin/hostname"
+mkdir "$T/run"; echo mpc-test > "$T/run/name"; echo mpc-test > "$T/run/hostname"
 BB=$(command -v busybox || true)
 if [ -z "$BB" ] && command -v docker > /dev/null; then
     docker run --rm busybox:1.36-musl cat /bin/busybox > "$T/bin/busybox" 2>/dev/null && chmod 755 "$T/bin/busybox" && BB=$T/bin/busybox
 fi
+# The library gives the script an environment of its own, so the stand-ins go in through the shell that runs it.
+shell() {   # file, command
+    printf '#!/bin/sh\nexport PATH="%s/bin:$PATH" MPC_GATEWAY_RUN="%s/run"\nexec %s "$@"\n' "$T" "$T" "$2" > "$1"; chmod 755 "$1"
+}
+shell "$T/bin/plainsh" /bin/sh; [ -z "$BB" ] || shell "$T/bin/bbsh" "$BB sh"
+use() { if [ "$1" = busybox ]; then export MPC_GATEWAY_ADDIN_SH="$T/bin/bbsh"; else export MPC_GATEWAY_ADDIN_SH="$T/bin/plainsh"; fi; }
 fail=0; check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
 wait_for() { i=0; while [ $i -lt "${2:-50}" ]; do eval "$1" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 gone() { [ ! -d "/proc/$1" ] || grep -q '^State:.*Z' "/proc/$1/status"; }
@@ -38,7 +47,7 @@ setup() {
 case "$1" in
     hash-password) cat > /dev/null; echo '$2a$10$fakehashfakehashfakehash' ;;
     validate)   # refuses a config that imports a file holding INVALID
-        for f in $(sed -n 's/^[[:space:]]*import //p' "$3"); do grep -q INVALID "$f" && exit 1; done; exit 0 ;;
+        for f in $(sed -n 's/^[[:space:]]*import \//\//p' "$3"); do grep -q INVALID "$f" && exit 1; done; exit 0 ;;
     run) env > "$HOME/fake.env"; echo "$@" > "$HOME/fake.args"; echo $$ > "$HOME/fake.pid"
          trap 'echo stopped > "$HOME/fake.stopped"; exit 0' TERM
          while :; do sleep 0.2; done ;;
@@ -66,12 +75,7 @@ check "no head -c or head -NUM in the script" '! grep -nE "head +-(c|[0-9])" gat
 
 for SH in /bin/sh ${BB:+busybox}; do
     echo "--- script run by $SH"
-    if [ "$SH" = busybox ]; then
-        printf '#!/bin/sh\nexec %s sh "$@"\n' "$BB" > "$T/bin/bbsh"; chmod 755 "$T/bin/bbsh"
-        export MPC_GATEWAY_ADDIN_SH="$T/bin/bbsh"
-    else
-        unset MPC_GATEWAY_ADDIN_SH
-    fi
+    use "$SH"
     setup "rescan_s=2"
     manifest remote 'ADDIN_NAME="MPC Remote"' ADDIN_WEB_PORT=6720
     manifest files 'ADDIN_NAME="Files"' ADDIN_CONF=files.conf ADDIN_WEB_PORT=6760 ADDIN_WEB_PORT_SETTING=port ADDIN_WEB_PATH=/files/
@@ -113,7 +117,7 @@ for SH in /bin/sh ${BB:+busybox}; do
     check "caddy stopped after MPC exits" 'wait_for "gone $C" && [ -e "$G/fake.stopped" ]'
     check "script gone too, pid files removed" 'wait_for "gone $RUNNER" && [ ! -e "$G/run.pid" ] && [ ! -e "$G/caddy.pid" ]'
 done
-unset MPC_GATEWAY_ADDIN_SH
+use /bin/sh
 
 echo "--- manifests"
 setup "rescan_s=2" "forward=mine:7000:16721 bad:x:1"
@@ -159,9 +163,69 @@ check "an addin can't take /settings/: a port of its own" 'grep -q "mine: ADDIN_
 stop_mpc
 setup "bind=0.0.0.0" "port=8443" "password=a-long-password"
 mpc; started
-check "bind=0.0.0.0: every address, the host name, no default_bind" '! grep -q default_bind "$G/Caddyfile" && grep -q "https://$(hostname):8443" "$G/Caddyfile" && grep -q "https://$(hostname).local:8443" "$G/Caddyfile"'
+check "bind=0.0.0.0: every address, the host name, no default_bind" '! grep -q default_bind "$G/Caddyfile" && grep -q "https://mpc-test:8443" "$G/Caddyfile" && grep -q "https://mpc-test.local:8443" "$G/Caddyfile"'
+check "the start page gives the .local address" 'grep -q "href=\"https://mpc-test.local:8443/\"" "$G/www/index.html"'
 check "password= from the settings, no password.txt made" '[ ! -e "$G/password.txt" ] && [ "$(cat "$G/password.sum")" = "$(printf %s a-long-password | sha256sum | cut -d" " -f1)" ]'
 stop_mpc
+
+echo "--- the device's name"
+name() { cat "$T/run/name"; }
+post() { api -X POST -H "X-Gateway-Settings: 1" -d "$1"; }
+for SH in /bin/sh ${BB:+busybox}; do
+    use "$SH"
+    setup "bind=0.0.0.0" "hostname=studio-mpc"; echo mpc-test > "$T/run/name"; rm -f "$T/run/mpc-gateway-stock-hostname"
+    mpc; started
+    check "$SH: hostname= set at the start, in /run/hostname too" '[ "$(name)" = studio-mpc ] && [ "$(cat "$T/run/hostname")" = studio-mpc ]'
+    check "$SH: answers at the new name and still at the stock one" 'grep -q "https://studio-mpc.local:443" "$G/Caddyfile" && grep -q "https://mpc-test.local:443" "$G/Caddyfile"'
+    check "$SH: the settings page knows the stock name" 'grep -q "const stock = \"mpc-test\";" "$G/www/settings.html"'
+    wait_for "[ -S $G/settings.sock ]"
+    check "$SH: bad names refused by the settings page's backend" '(for n in Studio a_b -a a- a.b localhost "a%20b" "%24(id)" "$(printf %064d 0)"; do post "hostname=$n" | grep -q "hostname: lower-case" || exit 1; done; [ ! -e "$G/settings.changed" ])'
+    post "hostname=other-mpc" > /dev/null
+    check "$SH: a name saved on the settings page is set without an MPC restart" 'wait_for "[ \$(name) = other-mpc ]" 100 && wait_for "grep -q https://other-mpc.local:443 $G/Caddyfile" 100 && ! grep -q studio-mpc.local "$G/Caddyfile"'
+    wait_for "[ -S $G/settings.sock ]"; sleep 1
+    post "hostname=" > /dev/null
+    check "$SH: emptied: the stock name is back" 'wait_for "[ \$(name) = mpc-test ]" 100 && wait_for "[ ! -e $T/run/mpc-gateway-stock-hostname ]" && [ "$(cat "$T/run/hostname")" = mpc-test ]'
+    stop_mpc
+    setup "bind=0.0.0.0" 'hostname=$(touch /tmp/x); a'; mpc; started
+    check "$SH: a bad name in the file: the stock name kept, logged" '[ "$(name)" = mpc-test ] && grep -q "keeping the stock name" "$G/log.txt"'
+    stop_mpc
+done
+
+echo "--- the certificate authority"
+# a server certificate signed with the key that stays on the device, checked as a browser would: $1 = its name
+signs() {
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$T/l.key" -subj "/CN=x" -out "$T/l.csr" 2>/dev/null
+    printf 'subjectAltName=%s\n' "$1" > "$T/l.ext"
+    openssl x509 -req -in "$T/l.csr" -CA "$G/ca/int.crt" -CAkey "$G/ca/int.key" -set_serial 7 -days 2 -extfile "$T/l.ext" -out "$T/l.crt" 2>/dev/null
+    openssl verify -purpose sslserver -CAfile "$G/ca/root.crt" -untrusted "$G/ca/int.crt" "$T/l.crt" > "$T/l.out" 2>&1
+}
+for SH in /bin/sh ${BB:+busybox}; do
+    use "$SH"
+    rm -rf /tmp/mpc-gateway-ca.*
+    setup "bind=0.0.0.0"; mpc; started
+    check "$SH: made at the first start, given to Caddy" '[ -s "$G/ca/root.crt" ] && grep -q "key $G/ca/int.key" "$G/Caddyfile"'
+    check "$SH: the root's key is nowhere" '[ -z "$(find "$G" -name "root.key")" ] && [ -z "$(ls -d /tmp/mpc-gateway-ca.* 2>/dev/null)" ] && [ "$(ls "$G/ca" | tr "\n" " ")" = "int.crt int.key name names root.crt " ]'
+    check "$SH: signs for local names and private addresses" '(for n in DNS:mpc-test.local DNS:any.local DNS:mpc-test DNS:localhost IP:127.0.0.1 IP:192.168.1.5 IP:10.1.2.3 IP:172.31.0.1 IP:169.254.1.1 IP:100.100.1.1; do signs $n || { echo "$n"; exit 1; }; done)'
+    check "$SH: and for nothing else" '(for n in DNS:example.com DNS:local.example.com DNS:notlocal IP:8.8.8.8 IP:172.32.0.1 IP:100.128.0.1 IP:::1; do signs $n && { echo "$n"; exit 1; }; grep -q "permitted subtree" "$T/l.out" || exit 1; done)'
+    check "$SH: the device's name in its name" 'openssl x509 -in "$G/ca/root.crt" -noout -subject | grep -qE "MPC Gateway mpc-test [0-9a-f]{4}$"'
+    check "$SH: the certificate page and the iPhone profile hold it" 'cmp -s "$G/ca/root.crt" "$G/www/root.crt" && [ "$(sed -n "/<data>/,/<.data>/{/data>/d;p}" "$G/www/mpc-gateway.mobileconfig" | base64 -d | sha256sum)" = "$(openssl x509 -in "$G/ca/root.crt" -outform DER | sha256sum)" ] && grep -q "security add-trusted-cert" "$G/www/certificate.html" && grep -q "Import-Certificate" "$G/www/certificate.html"'
+    check "$SH: the profile is a valid plist" 'python3 -I -c "import plistlib,sys; p=plistlib.load(open(sys.argv[1],\"rb\")); assert len(p[\"PayloadUUID\"])==36 and p[\"PayloadContent\"][0][\"PayloadType\"]==\"com.apple.security.root\" and p[\"PayloadUUID\"]!=p[\"PayloadContent\"][0][\"PayloadUUID\"]" "$G/www/mpc-gateway.mobileconfig"'
+    S0=$(sha256sum < "$G/ca/root.crt")
+    wait_for "[ -S $G/settings.sock ]"; api -X POST -d new_ca=1 > /dev/null; post "rescan_s=3" > /dev/null; sleep 4
+    check "$SH: kept over a restart, and a POST without the header can't replace it" '[ "$(sha256sum < "$G/ca/root.crt")" = "$S0" ]'
+    mkdir -p "$G/data/certificates/local"; post "new_ca=1" > /dev/null
+    check "$SH: a new one when asked, the old certificates gone" 'wait_for "! cmp -s $G/ca/root.crt $G/www/root.crt || [ \"\$(sha256sum < $G/ca/root.crt)\" != \"$S0\" ]" 100 && wait_for "cmp -s $G/ca/root.crt $G/www/root.crt" 100 && [ ! -e "$G/data/certificates/local" ] && [ ! -e "$G/new-ca" ] && ! grep -q new_ca "$G/mpc_gateway_addin.conf"'
+    stop_mpc
+done
+use /bin/sh
+setup "bind=0.0.0.0"; mkdir -p "$G/data/pki/authorities/local"; cp "$T/l.crt" "$G/data/pki/authorities/local/root.crt"; mpc; started
+check "an upgrade keeps the authority there was, and its page says it isn't limited" '[ ! -e "$G/ca" ] && ! grep -q "pki {" "$G/Caddyfile" && cmp -s "$T/l.crt" "$G/www/root.crt" && grep -q "could sign for any website" "$G/www/certificate.html"'
+wait_for "[ -S $G/settings.sock ]"; post "new_ca=1" > /dev/null
+check "replacing it deletes its folder" 'wait_for "[ -s $G/ca/root.crt ] && grep -q \"pki {\" $G/Caddyfile" 100 && [ ! -e "$G/data/pki/authorities/local" ]'
+stop_mpc
+setup "bind=0.0.0.0"; printf '#!/bin/sh\necho "2: eth0 inet 8.8.4.4/24 x"; echo "3: eth1 inet 192.168.7.7/24 x"\n' > "$T/bin/ip"; chmod 755 "$T/bin/ip"; mpc; started
+check "an address it may not sign for gets a site with the other authority" 'grep -q "^https://8.8.4.4:443 {" "$G/Caddyfile" && grep -q "https://192.168.7.7:443, " "$G/Caddyfile" && grep -q "ca unlimited$" "$G/Caddyfile"'
+stop_mpc; rm "$T/bin/ip"
 
 echo "--- refusals"
 setup "enabled=0"; mpc; sleep 1
