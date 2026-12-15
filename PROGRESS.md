@@ -186,4 +186,7 @@ The release zips were installed on both devices with `sh install.sh -y`.
 - **Chromium (Linux):** trusted by name and address; a certificate for example.com signed with the device's key refused
   (ERR_CERT_INVALID), the same recipe for ok.local accepted.
 - **Android 16 emulator, Chrome 133:** the page's own steps followed; the same two results, and an address accepted.
-- Not tested: a reboot with `hostname=` set, Gen2 hardware, two units with one name, a physical phone.
+- **Key 37, installed over 1.0.2 with install.sh -y, then rebooted with hostname=mpc-test:** settings and old authority
+  kept, the other addins routed; after the reboot the firmware set mpc-key-37, the gateway mpc-test, trusted 27 s after
+  the reboot command. Name emptied without a reboot: mpc-key-37 again. Left installed (4fe2e33, labelled 1.0.2).
+- Not tested: Gen2 hardware, two units with one name, a physical phone.
