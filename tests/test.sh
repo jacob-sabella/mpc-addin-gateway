@@ -41,7 +41,9 @@ field() { sed 's/.*) //' "/proc/$1/stat" | cut -d' ' -f"$2"; }   # fields counte
 G=$T/addins/gateway
 setup() {
     rm -rf "$T/addins"; mkdir -p "$G"
-    cp "$T/mpc_gateway_addin.so" "$T/gateway-settings" gateway-run.sh "$G/"
+    cp "$T/mpc_gateway_addin.so" "$T/gateway-settings" "$G/"
+    # the stand-in hostname by its path: some BusyBox builds (Ubuntu's busybox-static) run their own hostname before one on the PATH
+    sed -E "s#(\\(|\\{ |if )hostname (2>|\"\\\$WANT\")#\\1$T/bin/hostname \\2#g" gateway-run.sh > "$G/gateway-run.sh"
     cat > "$G/caddy" <<'EOF'
 #!/bin/sh
 case "$1" in
