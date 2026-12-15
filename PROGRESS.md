@@ -174,3 +174,23 @@ The release zips were installed on both devices with `sh install.sh -y`.
 ## 1.0.0 (2026-11-09)
 - Both devices were upgraded in place from the 1.0.0 release zips (`install.sh -y`); their settings were kept (bind=0.0.0.0).
 - **MPC Key 37 and MPC Sample:** 401 without a login, 200 as mpc/mpc, and the settings API answers. Remote, Commander and FileBrowser are all listed up, from their declared manifests (local declare-web-page builds).
+
+## Device name, limited certificate authority, certificate page (2026-12-15, branch hostname-and-certificates)
+- Asked for by MPC Sidekick's author: install steps per system, and a host name of your own.
+- `hostname=`: set with `hostname` and /run/hostname at each start (the firmware's az0x-setup-hostname resets it at boot);
+  systemd-resolved follows at once. The stock name stays in the certificate and is kept in /run to go back to.
+- Authority: made with the device's openssl; root key only in /tmp (tmpfs) and deleted; Caddy gets the root's certificate
+  and a constrained intermediate. Caddy 2.11.9 runs without the root key. Upgrades keep the old authority until asked.
+- **Key 37 (3.10.1.12), a separate copy in /tmp on port 8444:** name set, emptied and back; trusted by new name, stock
+  name and address; new authority from the settings API; the old root then refused. Installed gateway left untouched.
+- **Chromium (Linux):** trusted by name and address; a certificate for example.com signed with the device's key refused
+  (ERR_CERT_INVALID), the same recipe for ok.local accepted.
+- **Android 16 emulator, Chrome 133:** the page's own steps followed; the same two results, and an address accepted.
+- **Key 37, installed over 1.0.2 with install.sh -y, then rebooted with hostname=mpc-test:** settings and old authority
+  kept, the other addins routed; after the reboot the firmware set mpc-key-37, the gateway mpc-test, trusted 27 s after
+  the reboot command. Name emptied without a reboot: mpc-key-37 again. Left installed (4fe2e33, labelled 1.0.2).
+- **iOS 26.2 Simulator, Safari (GitHub macOS 15 runner):** the profile downloads, installs and shows under Certificate Trust
+  Settings, switched off as the page says. With the root trusted through simctl the gateway opens without a warning, and
+  example.com signed with the device's key is refused. Not shown: trust through that switch (the test didn't turn it on),
+  and the ok.local page (still loading in the screenshot, but its server log has no refusal from Safari). The Mac command wasn't tested: it waits for a password window.
+- Not tested: Gen2 hardware, two units with one name, a physical phone.

@@ -37,6 +37,28 @@ case "$ADDINS" in /*) ;; *) ADDINS=${D%/*} ;; esac   # the folder that holds eve
 ME=${D##*/}
 [ "$PORT" = 443 ] && HOME_URL="https://{host}/" || HOME_URL="https://{host}:$PORT/"   # {host}: Caddy fills it in
 
+# The device's name on the network: hostname= in the settings. The firmware sets its stock name (mpc-live-iii) at every
+# boot, before MPC starts, so this sets yours again each time; systemd-resolved then answers for <name>.local. The stock
+# name is kept in /run (gone at a reboot, as the change itself is), to go back to when the setting is emptied.
+RUN=${MPC_GATEWAY_RUN:-/run}
+STOCKFILE=$RUN/mpc-gateway-stock-hostname
+NAME=$(conf hostname)
+case "$NAME" in *[!a-z0-9-]*|-*|*-|localhost) say "hostname=$NAME: lower-case letters, digits and inner hyphens only; keeping the stock name"; NAME="" ;; esac
+[ ${#NAME} -le 63 ] || { say "hostname: 63 characters at most; keeping the stock name"; NAME=""; }
+CURRENT=$(hostname 2>/dev/null)
+STOCK=$(cat "$STOCKFILE" 2>/dev/null); [ -n "$STOCK" ] || STOCK=$CURRENT
+WANT=${NAME:-$STOCK}
+if [ -n "$WANT" ] && [ "$WANT" != "$CURRENT" ]; then
+    [ -s "$STOCKFILE" ] || printf '%s\n' "$STOCK" > "$STOCKFILE"
+    if hostname "$WANT" 2>> "$LOG"; then
+        [ ! -e "$RUN/hostname" ] || printf '%s\n' "$WANT" > "$RUN/hostname"
+        say "host name set to $WANT (was $CURRENT)"
+        [ -n "$NAME" ] || rm -f "$STOCKFILE"
+    else
+        say "couldn't set the host name to $WANT"
+    fi
+fi
+
 # The user name and password: user= and password= in the settings (the settings page writes them), both mpc when empty
 # or refused. Caddy is given only the password's bcrypt hash, made again when it changes (password.sum: its SHA-256).
 USER_NAME=$(conf user)
@@ -64,19 +86,136 @@ if [ ! -s password.hash ] || [ "$(cat password.sum 2>/dev/null)" != "$SUM" ]; th
 fi
 HASH=$(cat password.hash)
 
-# The names the gateway answers to, each with its own certificate from Caddy's local authority: the device itself, and
-# with bind=0.0.0.0 every IPv4 address it has now, its host name and <name>.local.
+# The certificate authority people install. Its root signs one intermediate, limited to names and addresses found on a
+# local network, and the root's key is then deleted: it is only ever in /tmp, which is memory on the devices. So what
+# stays here (ca/int.key) can't make a certificate any browser accepts for another website. Made at the first start, or
+# when the certificate page asks for a new one (the file new-ca). A gateway from before this keeps the authority Caddy
+# made (data/pki/authorities/local, not limited), which people may have installed, until then. Without openssl, Caddy
+# makes its own too. Fixed dates: the clock can be wrong at a first start.
+CADIR=$D/ca
+OLDROOT=$D/data/pki/authorities/local/root.crt
+make_ca() {
+    command -v openssl > /dev/null || { say "no openssl here: Caddy makes the certificate authority, not limited to local names"; return 1; }
+    t=$(mktemp -d /tmp/mpc-gateway-ca.XXXXXX) || return 1
+    h=$(hostname 2>/dev/null); case "$h" in ''|*[!A-Za-z0-9-]*) h=mpc ;; esac
+    id=$(openssl rand -hex 2 2>> "$LOG")
+    caname="MPC Gateway $(printf '%.40s' "$h") $id"
+    { echo "$h"; echo "$STOCK"; } | grep -v '[^A-Za-z0-9-]' | grep . | sort -u > "$t/names"
+    {
+        cat <<'EOF'
+[ca]
+default_ca=d
+[d]
+dir=.
+new_certs_dir=.
+database=index
+serial=serial
+default_md=sha256
+policy=p
+unique_subject=no
+[p]
+commonName=supplied
+[req]
+distinguished_name=dn
+prompt=no
+[dn]
+CN=x
+[root]
+basicConstraints=critical,CA:TRUE
+keyUsage=critical,keyCertSign,cRLSign
+subjectKeyIdentifier=hash
+[int]
+basicConstraints=critical,CA:TRUE,pathlen:0
+keyUsage=critical,keyCertSign,cRLSign
+extendedKeyUsage=serverAuth
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid
+nameConstraints=critical,@nc
+[nc]
+permitted;IP.1=127.0.0.0/255.0.0.0
+permitted;IP.2=10.0.0.0/255.0.0.0
+permitted;IP.3=172.16.0.0/255.240.0.0
+permitted;IP.4=192.168.0.0/255.255.0.0
+permitted;IP.5=169.254.0.0/255.255.0.0
+permitted;IP.6=100.64.0.0/255.192.0.0
+permitted;DNS.1=local
+permitted;DNS.2=localhost
+EOF
+        i=3; while read -r n; do echo "permitted;DNS.$i=$n"; i=$((i + 1)); done < "$t/names"
+    } > "$t/cnf"
+    if (
+        set -e
+        cd "$t"; : > index; openssl rand -hex 16 > serial
+        for k in root int; do
+            openssl ecparam -name prime256v1 -genkey -noout -out $k.key
+            [ $k = root ] && cn=$caname || cn="$caname device"
+            openssl req -new -config cnf -key $k.key -subj "/CN=$cn" -out $k.csr
+        done
+        dates="-startdate 20260101000000Z -enddate 20460101000000Z"
+        openssl ca -batch -notext -config cnf -selfsign -keyfile root.key -in root.csr -out root.crt -extensions root $dates
+        openssl ca -batch -notext -config cnf -cert root.crt -keyfile root.key -in int.csr -out int.crt -extensions int $dates
+    ) >> "$LOG" 2>&1 && [ -s "$t/root.crt" ] && [ -s "$t/int.crt" ] &&
+        rm -rf "$CADIR.new" && mkdir "$CADIR.new" && cp "$t/root.crt" "$t/int.crt" "$t/int.key" "$t/names" "$CADIR.new/" &&
+        printf '%s\n' "$caname" > "$CADIR.new/name"; then
+        rm -rf "$t" "$CADIR"
+        mv "$CADIR.new" "$CADIR"
+        # the old authority's key, and the certificates signed with it, which Caddy would go on using
+        rm -rf "$D/data/pki/authorities/local" "$D/data/certificates/local"
+        say "made the certificate authority $caname"
+    else
+        rm -rf "$t" "$CADIR.new"
+        say "couldn't make a certificate authority"
+        return 1
+    fi
+}
+if [ -z "$USERCFG" ]; then
+    if [ -e new-ca ] || { [ ! -s "$CADIR/root.crt" ] && [ ! -s "$OLDROOT" ]; }; then make_ca; fi
+fi
+rm -f new-ca
+LIMITED=0; [ -z "$USERCFG" ] && [ -s "$CADIR/root.crt" ] && LIMITED=1
+# Whether the limited authority may sign for a name or address. The others (a public address, a name made up since)
+# get a certificate from a second authority nobody installs: the browser warns, and can be clicked past.
+within() {
+    [ $LIMITED = 1 ] || return 0
+    case "$1" in
+        localhost|*.local|127.*|10.*|192.168.*|169.254.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+        100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+    esac
+    grep -qxF -- "$1" "$CADIR/names"
+}
+
+# The names the gateway answers to, each with its own certificate from the authority: the device itself, and with
+# bind=0.0.0.0 every IPv4 address it has now, its host name and <name>.local, and the same for its stock name (which
+# other devices may remember for a while after a change).
 hosts() {
     echo 127.0.0.1; echo localhost
     [ "$BIND" = 0.0.0.0 ] || return 0
     { ip -4 -o addr show 2>/dev/null | sed -n 's/.* inet \([0-9.]*\)\/.*/\1/p'
       [ -n "$(command -v ip)" ] || ifconfig 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p; s/.*inet \([0-9.]*\) .*/\1/p'
     } | grep -v '^127\.' | sort -u
-    n=$(hostname 2>/dev/null)
-    case "$n" in ''|localhost|*[!A-Za-z0-9-]*) ;; *) echo "$n"; echo "$n.local" ;; esac
+    { hostname 2>/dev/null; echo "$STOCK"; } | awk 'NF && !seen[$0]++' | while read -r n; do
+        case "$n" in localhost|*[!A-Za-z0-9-]*) ;; *) echo "$n"; echo "$n.local" ;; esac
+    done
 }
-sites() {   # the site address list for a port: https://a:port, https://b:port
-    s=""; for h in $HOSTS; do s="$s${s:+, }https://$h:$1"; done; printf '%s' "$s"
+# The sites for a port, all with the same content, the snippet $2: the hosts the authority may sign for, then the rest.
+sites() {   # port, snippet
+    s="" o=""
+    for h in $HOSTS; do
+        if within "$h"; then s="$s${s:+, }https://$h:$1"; else o="$o${o:+, }https://$h:$1"; fi
+    done
+    echo "$s {"
+    echo "	tls internal"
+    echo "	import $2"
+    echo "}"
+    [ -n "$o" ] || return 0
+    echo "$o {"
+    echo "	tls {"
+    echo "		issuer internal {"
+    echo "			ca unlimited"
+    echo "		}"
+    echo "	}"
+    echo "	import $2"
+    echo "}"
 }
 
 # The web services other addins declare in their addin.manifest (docs/ADDINS.md in mpc-vst-plugins):
@@ -107,7 +246,7 @@ services() {
         path=$(kv "$m" ADDIN_WEB_PATH)
         case "$path" in
             '') path=- ;;
-            /settings/*) say "$id: ADDIN_WEB_PATH=$path is the gateway's own; a port of its own instead"; path=- ;;
+            /settings/*|/certificate/*) say "$id: ADDIN_WEB_PATH=$path is the gateway's own; a port of its own instead"; path=- ;;
             /*/) case "$path" in *//*|*[!A-Za-z0-9/._~-]*|*/./*|*/../*) say "$id: ADDIN_WEB_PATH=$path refused"; path=- ;; esac ;;
             *) say "$id: ADDIN_WEB_PATH must start and end with /, ignored"; path=- ;;
         esac
@@ -191,10 +330,24 @@ write_caddyfile() {
         echo "	log {"
         echo "		level WARN"
         echo "	}"
+        if [ $LIMITED = 1 ]; then
+            echo "	pki {"
+            echo "		ca local {"
+            echo "			name \"$(cat "$CADIR/name")\""
+            echo "			root {"
+            echo "				cert $CADIR/root.crt"
+            echo "			}"
+            echo "			intermediate {"
+            echo "				cert $CADIR/int.crt"
+            echo "				key $CADIR/int.key"
+            echo "			}"
+            echo "		}"
+            for h in $HOSTS; do within "$h" || { echo "		ca unlimited {"; echo "			name \"MPC Gateway (do not install)\""; echo "		}"; break; }; done
+            echo "	}"
+        fi
         echo "}"
         echo ""
-        echo "$(sites "$PORT") {"
-        echo "	tls internal"
+        echo "(front) {"
         auth
         echo "	# the settings page's backend (gateway-settings, on a socket in this folder)"
         echo "	handle /settings/api {"
@@ -202,6 +355,10 @@ write_caddyfile() {
         echo "	}"
         echo "	redir /settings /settings/"
         echo "	rewrite /settings/ /settings.html"
+        echo "	redir /certificate /certificate/"
+        echo "	rewrite /certificate/ /certificate.html"
+        echo "	header /root.crt Content-Type application/x-x509-ca-cert"
+        echo "	header /mpc-gateway.mobileconfig Content-Type application/x-apple-aspen-config"
         printf '%s\n' "$SERVICES" | while IFS="$TAB" read -r id name p path g; do
             [ -n "$id" ] && [ "$path" != - ] || continue
             echo "	# $id"
@@ -219,20 +376,21 @@ write_caddyfile() {
         echo "		file_server"
         echo "	}"
         echo "}"
+        sites "$PORT" front
         { printf '%s\n' "$SERVICES" | while IFS="$TAB" read -r id name p path g; do
             [ -n "$id" ] && [ "$g" != - ] && echo "$id$TAB$name$TAB$p$TAB$g"
           done; forwards | while read -r n a g; do echo "$n$TAB$n$TAB$a$TAB$g"; done; } |
         while IFS="$TAB" read -r n name a g; do
             echo ""
             echo "# $n"
-            echo "$(sites "$g") {"
-            echo "	tls internal"
+            echo "(port$g) {"
             auth
             proxy "	" "$a"
             echo "	handle_errors 502 {"
             echo "		respond \"$name isn't running on this device right now. Start page: $HOME_URL\" 502"
             echo "	}"
             echo "}"
+            sites "$g" "port$g"
         done
     } > "$1.new" && mv "$1.new" "$1"
 }
@@ -269,7 +427,7 @@ write_status() {
         done; }
         echo ']}'
     } > www/services.json.new
-    [ -s www/root.crt ] || { [ -s data/pki/authorities/local/root.crt ] && cp -f data/pki/authorities/local/root.crt www/root.crt; }
+    publish_ca
     if [ -f www/services.json ] && [ -f www/index.html ] && [ "$(cat www/services.json.new)" = "$(cat www/services.json)" ]; then
         rm -f www/services.json.new www/items.new
         return 0
@@ -280,7 +438,144 @@ write_status() {
     rm -f www/items.new
 }
 
-# Both pages' look (dark, neon accents).
+# The certificate authority to install, as www/root.crt and the certificate page, when it changed (Caddy makes its own
+# only once it runs, so this is looked at again with the start page).
+publish_ca() {
+    root=$OLDROOT; [ $LIMITED = 1 ] && root=$CADIR/root.crt
+    [ -s "$root" ] || return 0
+    cmp -s "$root" www/root.crt && [ -s www/certificate.html ] && return 0
+    if [ $LIMITED = 1 ]; then caname=$(cat "$CADIR/name"); else caname="Caddy Local Authority"; fi
+    cp -f "$root" www/root.crt.new && mv www/root.crt.new www/root.crt
+    write_profile "$caname" > www/mpc-gateway.mobileconfig.new && mv www/mpc-gateway.mobileconfig.new www/mpc-gateway.mobileconfig
+    write_certificate_page "$caname" > www/certificate.html.new && mv www/certificate.html.new www/certificate.html
+}
+uuid() { echo "$1" | sed 's/^\(........\)\(....\)\(....\)\(....\)\(............\).*/\1-\2-\3-\4-\5/'; }
+# An iPhone or iPad configuration profile holding the root. Its ids come from the certificate: installing it again
+# replaces it, and another device's sits beside it.
+write_profile() {   # the authority's name
+    h=$(sha256sum < www/root.crt | cut -d' ' -f1)
+    a=$(uuid "$h"); b=$(uuid "${h#????????????????????????????????}")
+    cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+<key>PayloadContent</key>
+<array>
+<dict>
+<key>PayloadCertificateFileName</key><string>root.crt</string>
+<key>PayloadContent</key>
+<data>
+$(sed '/-----/d' www/root.crt)
+</data>
+<key>PayloadDisplayName</key><string>$1</string>
+<key>PayloadIdentifier</key><string>mpc-gateway.$a.root</string>
+<key>PayloadType</key><string>com.apple.security.root</string>
+<key>PayloadUUID</key><string>$b</string>
+<key>PayloadVersion</key><integer>1</integer>
+</dict>
+</array>
+<key>PayloadDescription</key><string>Lets this device trust the web pages of your MPC.</string>
+<key>PayloadDisplayName</key><string>$1</string>
+<key>PayloadIdentifier</key><string>mpc-gateway.$a</string>
+<key>PayloadType</key><string>Configuration</string>
+<key>PayloadUUID</key><string>$a</string>
+<key>PayloadVersion</key><integer>1</integer>
+</dict>
+</plist>
+EOF
+}
+# How to install it on each system. The commands hold the certificate itself, so there's nothing to download first.
+write_certificate_page() {   # the authority's name
+    cat <<'EOF'
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MPC Gateway certificate</title>
+EOF
+    style
+    cat <<EOF
+<main>
+<header><h1>Certificate</h1><a class="nav" href="/">Start page</a></header>
+<p class="sub">Install this MPC's certificate authority once on each phone or computer, and its browsers stop warning
+about the gateway. Do it on a network you trust. Its name there: <b>$1</b></p>
+EOF
+    if [ $LIMITED = 1 ]; then
+        echo '<p class="sub">It only works for local names (.local) and private network addresses, not for other websites.</p>'
+    else
+        echo '<p class="warn">This certificate authority could sign for any website, and its key is on the MPC. Make a new one, limited to local addresses, at the bottom of this page before you install it.</p>'
+    fi
+    cat <<EOF
+<details id="ios"><summary>iPhone and iPad</summary><ol>
+<li>In Safari, open the <a href="/mpc-gateway.mobileconfig">profile</a> and allow the download.</li>
+<li>In the Settings app, tap <b>Profile Downloaded</b> (or General, VPN &amp; Device Management), then <b>Install</b>. It says
+"Not Verified": that's expected.</li>
+<li>Go to General, About, <b>Certificate Trust Settings</b> and turn on <b>$1</b>. Without this step nothing changes.</li>
+</ol></details>
+<details id="mac"><summary>Mac</summary>
+<p>Paste this into Terminal and confirm with your password. Then restart the browser.</p>
+<pre>cat &gt; /tmp/mpc-gateway.crt &lt;&lt;'END'
+$(cat www/root.crt)
+END
+security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keychain-db /tmp/mpc-gateway.crt</pre>
+<button type="button" class="copy">Copy</button></details>
+<details id="windows"><summary>Windows</summary>
+<p>Paste this into PowerShell (no administrator needed), press Enter, and answer Yes. Then restart the browser.</p>
+<pre>\$f = "\$env:TEMP\mpc-gateway.crt"
+@'
+$(cat www/root.crt)
+'@ | Set-Content -Encoding ascii \$f
+Import-Certificate -FilePath \$f -CertStoreLocation Cert:\CurrentUser\Root</pre>
+<button type="button" class="copy">Copy</button></details>
+<details id="android"><summary>Android</summary><ol>
+<li>Download the <a href="/root.crt" download="mpc-gateway.crt">certificate</a>. If Android says it must be installed in
+Settings, tap Close.</li>
+<li>In the Settings app, go to Security &amp; privacy, More security &amp; privacy, <b>Encryption &amp; credentials</b>,
+Install a certificate, <b>CA certificate</b>. (Names differ between phones: searching Settings for "CA certificate" helps.)</li>
+<li>Tap <b>Install anyway</b> and pick mpc-gateway.crt.</li>
+</ol><p>Android has no one-tap install for this. Chrome uses the certificate; many other apps don't.</p></details>
+<details id="linux"><summary>Linux</summary>
+<p>Download the <a href="/root.crt" download="mpc-gateway.crt">certificate</a>, then, in the folder it's in:</p>
+<p>Arch, Fedora:</p><pre>sudo trust anchor mpc-gateway.crt</pre>
+<p>Debian, Ubuntu:</p><pre>sudo cp mpc-gateway.crt /usr/local/share/ca-certificates/ &amp;&amp; sudo update-ca-certificates</pre>
+<p>A browser that still warns needs it in its own certificate settings, under Authorities.</p></details>
+<details id="new"><summary>Make a new certificate authority</summary>
+<p>For an MPC that changed hands, or whose files someone else may have copied. Every phone and computer needs the new one
+installed, and you should remove the old one, <b>$1</b>, from each.</p>
+<button type="button" id="renew">Make a new one</button><p id="msg" role="status"></p></details>
+</main>
+EOF
+    cat <<'EOF'
+<script>
+const ua = navigator.userAgent;
+const os = /iPhone|iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) ? "ios" : /Android/.test(ua) ? "android" :
+  /Macintosh/.test(ua) ? "mac" : /Windows/.test(ua) ? "windows" : "linux";
+document.getElementById(os).open = true;
+for (const b of document.querySelectorAll(".copy")) b.addEventListener("click", async () => {
+  const pre = b.previousElementSibling;
+  try { await navigator.clipboard.writeText(pre.textContent + "\n"); b.textContent = "Copied"; }
+  catch (e) { getSelection().selectAllChildren(pre); b.textContent = "Selected: copy it"; }
+});
+const renew = document.getElementById("renew"), msg = document.getElementById("msg");
+let sure = false;
+renew.addEventListener("click", async () => {
+  if (!sure) { sure = true; renew.textContent = "Yes, replace it"; return; }
+  renew.disabled = true;
+  try {
+    const r = await fetch(location.origin + "/settings/api", {method: "POST", body: "new_ca=1",
+      headers: {"X-Gateway-Settings": "1", "Content-Type": "application/x-www-form-urlencoded"}}), d = await r.json();
+    if (!r.ok) throw new Error(d.error || r.status);
+    msg.className = "ok"; msg.textContent = "The gateway is starting again with a new one. This page reloads; the browser will warn until you install it.";
+    setTimeout(() => location.reload(), 10000);
+  } catch (e) { msg.className = "err"; msg.textContent = "Not done: " + e.message; renew.disabled = false; }
+});
+</script>
+</html>
+EOF
+}
+
+# The pages' look (dark, neon accents).
 style() {
     cat <<'EOF'
 <style>
@@ -302,6 +597,9 @@ label.check{display:flex;align-items:center;gap:.6rem}label.check input{width:au
 fieldset{border:1px solid #3a2d57;border-radius:.6rem;padding:.8rem 1rem;display:grid;gap:.9rem}legend{color:var(--dim);padding:0 .4rem}
 button{font:inherit;font-weight:700;color:#120d1f;background:var(--accent);border:0;border-radius:.5rem;padding:.7rem 1.2rem;cursor:pointer;justify-self:start}
 button:disabled{opacity:.5;cursor:default}#msg{min-height:1.4em}#msg.err{color:var(--down)}#msg.ok{color:var(--up)}
+details{background:var(--card);border-radius:.6rem;padding:.8rem 1rem;margin:.5rem 0}summary{font-weight:600;cursor:pointer}
+details a,p.sub a{color:var(--accent)}details li{display:list-item;background:none;padding:0;margin:.5rem 0}details ol{padding-left:1.3rem}
+ol{list-style:decimal}pre{background:var(--bg);border-radius:.4rem;padding:.7rem;overflow-x:auto;font-size:.8rem}
 </style>
 EOF
 }
@@ -328,6 +626,9 @@ EOF
 <small id="pwnote">No spaces, quotes or backslashes. Leave empty to keep the one there is.</small></label>
 </fieldset>
 <fieldset><legend>Network</legend>
+<label>Device name<input name="hostname" maxlength="63" pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" autocapitalize="none" spellcheck="false">
+<small>The MPC answers at this name with .local after it. Lower-case letters, digits and hyphens; empty for its stock name.
+Two of the same model on one network need different names.</small></label>
 <label>Listen on<select name="bind"><option value="127.0.0.1">This device only (reach it through an SSH tunnel)</option>
 <option value="0.0.0.0">Every network the device is on</option></select></label>
 <label>HTTPS port<input name="port" type="number" min="1" max="65535" required></label>
@@ -349,9 +650,13 @@ EOF
 </form>
 </main>
 <script>
+EOF
+    case "$STOCK" in *[!A-Za-z0-9-]*) echo 'const stock = "";' ;; *) echo "const stock = \"$STOCK\";" ;; esac
+    cat <<'EOF'
+document.querySelector("[name=hostname]").placeholder = stock;
 // Fetched by origin: a page opened with user:password@ in its address can't fetch a relative URL.
 const api = location.origin + "/settings/api", f = document.getElementById("f"), msg = document.getElementById("msg");
-const keys = ["user", "bind", "port", "forward", "nice", "memory_mb", "rescan_s", "log", "config", "addins_dir"];
+const keys = ["user", "hostname", "bind", "port", "forward", "nice", "memory_mb", "rescan_s", "log", "config", "addins_dir"];
 const say = (t, c) => { msg.textContent = t; msg.className = c || ""; };
 async function load() {
   try {
@@ -380,7 +685,11 @@ f.addEventListener("submit", async ev => {
       say("Saved. The gateway now listens on the device only: reach it through an SSH tunnel to port " + port + ".", "ok");
       return;
     }
-    const url = local ? location.origin + "/" : "https://" + location.hostname + (port === "443" ? "" : ":" + port) + "/";
+    // reached by name: go on at the new one. By address: stay there.
+    const name = b.get("hostname") || stock;
+    let host = location.hostname;
+    if (name && host.endsWith(".local")) host = name + ".local"; else if (name && /^[a-z0-9-]+$/i.test(host)) host = name;
+    const url = local ? location.origin + "/" : "https://" + host + (port === "443" ? "" : ":" + port) + "/";
     say("Saved. The gateway is starting again with the new settings; opening " + url + " …", "ok");
     setTimeout(() => { location.href = url; }, 7000);
   } catch (e) { say("Not saved: " + e.message, "err"); document.getElementById("save").disabled = false; }
@@ -405,7 +714,11 @@ write_page() {   # file with the list's rows
 EOF
     style
     echo "<main><header><h1>$h</h1><a class=\"nav\" href=\"/settings/\">Settings</a></header>"
-    echo '<p class="sub">Web services on this device</p>'
+    a=""
+    if [ "$BIND" = 0.0.0.0 ]; then
+        case "$h" in localhost|*[!A-Za-z0-9-]*) ;; *) a=https://$h.local; [ "$PORT" = 443 ] || a=$a:$PORT ;; esac
+    fi
+    echo "<p class=\"sub\">Web services on this device${a:+, at <a href=\"$a/\">$a</a>}</p>"
     if [ "$DEFAULT_PW" = 1 ]; then
         if [ "$BIND" = 0.0.0.0 ]; then w="anyone on your network can log in with it."; else w="change it before you open the gateway to your network."; fi
         echo "<p class=\"warn\">This gateway still has the default password, mpc: $w <a href=\"/settings/\">Change it</a></p>"
@@ -414,8 +727,8 @@ EOF
     cat "$1"
     cat <<'EOF'
 </ul>
-<footer>To stop the certificate warning, install <a href="/root.crt">this device's certificate authority</a> on your
-computer and trust it for websites.</footer>
+<footer>To stop the certificate warning, <a href="/certificate/">install this device's certificate</a> on your phone or
+computer.</footer>
 </main>
 <script>
 // Port services link to this page's host name on their own port. The list refreshes from services.json (by origin:
@@ -468,7 +781,7 @@ configure() {
 HOSTS=$(hosts)
 SERVICES=$(services)
 mkdir -p www
-rm -f www/index.html   # the page shows the settings of this start (the default password banner), so it's made again
+rm -f www/index.html www/certificate.html   # made again: they show this start's settings, and may come from an older version
 write_settings_page
 if [ -n "$USERCFG" ]; then
     CFG=$USERCFG
