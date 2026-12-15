@@ -189,4 +189,8 @@ The release zips were installed on both devices with `sh install.sh -y`.
 - **Key 37, installed over 1.0.2 with install.sh -y, then rebooted with hostname=mpc-test:** settings and old authority
   kept, the other addins routed; after the reboot the firmware set mpc-key-37, the gateway mpc-test, trusted 27 s after
   the reboot command. Name emptied without a reboot: mpc-key-37 again. Left installed (4fe2e33, labelled 1.0.2).
+- **iOS 26.2 Simulator, Safari (GitHub macOS 15 runner):** the profile downloads, installs and shows under Certificate Trust
+  Settings, switched off as the page says. With the root trusted through simctl the gateway opens without a warning, and
+  example.com signed with the device's key is refused. Not shown: trust through that switch (the test didn't turn it on),
+  and the ok.local control (still loading in the screenshot). The Mac command wasn't tested: it waits for a password window.
 - Not tested: Gen2 hardware, two units with one name, a physical phone.
