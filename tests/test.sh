@@ -118,6 +118,15 @@ for SH in /bin/sh ${BB:+busybox}; do
     check "the settings backend stops too, its socket removed" 'wait_for "gone $H" && [ ! -e "$G/settings.sock" ]'
     check "caddy stopped after MPC exits" 'wait_for "gone $C" && [ -e "$G/fake.stopped" ]'
     check "script gone too, pid files removed" 'wait_for "gone $RUNNER" && [ ! -e "$G/run.pid" ] && [ ! -e "$G/caddy.pid" ]'
+    # systemd stops the service: TERM to all its processes, and again to those left once MPC has exited
+    setup
+    sed -i "s/^ *trap .* TERM\$/trap '' TERM/" "$G/caddy"   # a Caddy that goes on waiting
+    mpc
+    check "caddy started again" started
+    C=$(cat "$G/fake.pid" 2>/dev/null || echo 0); RUNNER=$(cat "$G/run.pid")
+    kill "$PID" "$RUNNER"; sleep 3; kill "$RUNNER" 2>/dev/null || true
+    check "a Caddy that doesn't stop is killed, also when the script gets a second TERM" 'wait_for "gone $C" 80'
+    stop_mpc
 done
 use /bin/sh
 

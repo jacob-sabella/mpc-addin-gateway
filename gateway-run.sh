@@ -844,7 +844,9 @@ halt() {   # Caddy and the settings backend
     rm -f "$PIDFILE" settings.pid settings.sock
 }
 stop() {
-    trap - TERM INT HUP
+    # Ignored, not back to their defaults: systemd sends TERM to every process of the service, and again to those left
+    # once MPC has exited. The second one would end this script before halt gets to its kill -9.
+    trap '' TERM INT HUP
     halt
     [ "$(cat run.pid 2>/dev/null)" = $$ ] && rm -f run.pid
     say "stopped"
