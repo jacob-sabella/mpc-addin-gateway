@@ -124,6 +124,7 @@ for SH in /bin/sh ${BB:+busybox}; do
     mpc
     check "caddy started again" started
     C=$(cat "$G/fake.pid" 2>/dev/null || echo 0); RUNNER=$(cat "$G/run.pid")
+    check "Caddy told not to wait for open streams when it stops" 'grep -q "^	grace_period 1s$" "$G/Caddyfile"'
     kill "$PID" "$RUNNER"; sleep 3; kill "$RUNNER" 2>/dev/null || true
     check "a Caddy that doesn't stop is killed, also when the script gets a second TERM" 'wait_for "gone $C" 80'
     stop_mpc
