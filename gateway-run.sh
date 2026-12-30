@@ -323,6 +323,9 @@ write_caddyfile() {
         echo "	skip_install_trust"
         echo "	auto_https disable_redirects"
         echo "	persist_config off"
+        # How long Caddy waits for open requests when it stops. Without it, for as long as they last, and the live stream
+        # of an open page never ends when its service runs on without MPC. A reload doesn't cut the streams.
+        echo "	grace_period 1s"
         [ "$BIND" = 127.0.0.1 ] && echo "	default_bind 127.0.0.1"
         echo "	servers {"
         echo "		protocols h1 h2"
@@ -844,7 +847,9 @@ halt() {   # Caddy and the settings backend
     rm -f "$PIDFILE" settings.pid settings.sock
 }
 stop() {
-    trap - TERM INT HUP
+    # Ignored, not back to their defaults: systemd sends TERM to every process of the service, and again to those left
+    # once MPC has exited. The second one would end this script before halt gets to its kill -9.
+    trap '' TERM INT HUP
     halt
     [ "$(cat run.pid 2>/dev/null)" = $$ ] && rm -f run.pid
     say "stopped"
