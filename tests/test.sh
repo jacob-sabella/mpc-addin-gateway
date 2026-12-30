@@ -40,7 +40,9 @@ field() { sed 's/.*) //' "/proc/$1/stat" | cut -d' ' -f"$2"; }   # fields counte
 # and the given addins' manifests (made by the caller in $T/addins/<id>/).
 G=$T/addins/gateway
 setup() {
-    rm -rf "$T/addins"; mkdir -p "$G"
+    # twice: the last run of the script logs "stopped" after its run.pid is gone, which can put a file back
+    rm -rf "$T/addins" 2>/dev/null || { sleep 1; rm -rf "$T/addins"; }
+    mkdir -p "$G"
     cp "$T/mpc_gateway_addin.so" "$T/gateway-settings" "$G/"
     # the stand-in hostname by its path: some BusyBox builds (Ubuntu's busybox-static) run their own hostname before one on the PATH
     sed -E "s#(\\(|\\{ |if )hostname (2>|\"\\\$WANT\")#\\1$T/bin/hostname \\2#g" gateway-run.sh > "$G/gateway-run.sh"
